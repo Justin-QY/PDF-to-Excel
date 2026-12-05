@@ -3,7 +3,7 @@
 <head>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>天天采配清单-PDF转Excel · 网页版</title>
+<title>PDF 表格转 Excel · 兼容天天采配</title>
 <style>
   * { box-sizing: border-box; margin: 0; padding: 0; -webkit-user-select: none; user-select: none; }
 
@@ -100,7 +100,7 @@
   .dot.error { background: #d9564f; }
   @keyframes pulse { 0%,100%{opacity:1;transform:scale(1)} 50%{opacity:.35;transform:scale(.75)} }
 
-  .body { flex: 1; display: flex; flex-direction: column; gap: 8px; padding: 9px 12px 11px; min-height: 0; }
+  .body { flex: 1; display: flex; flex-direction: column; gap: 8px; padding: 9px 12px 11px; min-height: 0; overflow-y: auto; }
 
   .card {
     background: var(--glass-2);
@@ -111,6 +111,7 @@
     min-height: 0;
   }
   .card-hd { display: flex; align-items: center; gap: 8px; padding: 10px 16px 6px; }
+  .upload-card { flex: 1; min-height: 360px; }
   .card-hd h2 { font-size: 12.5px; font-weight: 600; letter-spacing: .3px; }
   .card-hd .hint { font-size: 11.5px; color: var(--ink-3); }
   .card-hd .right { margin-left: auto; display: flex; gap: 4px; }
@@ -186,6 +187,14 @@
   .dirwrap input::placeholder, .namewrap input::placeholder { color: #a8b1c1; }
   .namewrap { flex: 0 0 240px; min-width: 140px; }
   .set-tip { font-size: 11px; color: var(--ink-3); min-width: 0; }
+  .mode-select {
+    height: 28px; padding: 0 8px; border-radius: 8px;
+    border: 1px solid rgba(255,255,255,.9); background: rgba(255,255,255,.75);
+    font: inherit; font-size: 11.5px; color: var(--ink-2); max-width: 100%;
+  }
+  .mode-select:focus { outline: 2px solid var(--accent); outline-offset: 1px; }
+  .settings input:disabled, .settings select:disabled, .chip:disabled { opacity: .5; cursor: not-allowed; }
+  .parser-help { line-height: 1.6; color: var(--ink-2); }
   .chips { display: flex; gap: 5px; flex: 0 0 auto; }
   .chip {
     height: 26px; padding: 0 10px; border-radius: 8px;
@@ -321,6 +330,7 @@
     body { padding: 0; }
     .app { width: 100%; height: 100vh; min-height: 0; border-radius: 0; border: 0; }
     .note-pill { display: none; }
+    .brand span { display: none; }
     .namewrap { flex: 1 1 100%; }
     .progress-card { flex-wrap: wrap; }
     .actions { width: 100%; }
@@ -341,7 +351,7 @@
           <path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><path d="M14 2v6h6"/>
         </svg>
       </div>
-      <b>天天采配清单-PDF转Excel</b><span>网页版 v1.5</span>
+      <b>PDF 表格转 Excel</b><span>兼容天天采配 · v1.6</span>
     </div>
     <div class="spacer"></div>
     <div class="note-pill">文件转换完即删除 · 结果保留 30 分钟</div>
@@ -349,7 +359,7 @@
   </div>
 
   <div class="body">
-    <div class="card" style="flex:1;">
+    <div class="card upload-card">
       <div class="card-hd">
         <h2>待转换文件</h2><span class="hint" id="fileHint">未选择</span>
         <div class="right">
@@ -365,7 +375,7 @@
         </svg>
         <div class="txt">
           <p>点击选择 PDF，或 <em>拖放到这里</em> / 添加整个文件夹</p>
-          <small>支持多选 · 仅处理文字版 PDF（天天采配导出）</small>
+          <small>支持多选 · 文字型 PDF 表格 · 扫描件请先进行 OCR</small>
         </div>
       </div>
       <input type="file" id="fileInput" multiple accept=".pdf,application/pdf" hidden>
@@ -376,6 +386,25 @@
       </div>
 
       <div class="settings">
+        <div class="set-row">
+          <div class="set-item">
+            <label for="parserMode">解析模式</label>
+            <select class="mode-select" id="parserMode" aria-describedby="parserHelp">
+              <option value="auto">自动识别（推荐）</option>
+              <option value="generic">通用表格</option>
+              <option value="tiantian">天天采配专用</option>
+            </select>
+          </div>
+          <div class="set-item">
+            <label for="tableStrategy">表格识别</label>
+            <select class="mode-select" id="tableStrategy" aria-describedby="parserHelp">
+              <option value="auto">自动</option>
+              <option value="lines">有框线</option>
+              <option value="text">无框线（文字对齐）</option>
+            </select>
+          </div>
+        </div>
+        <div class="set-tip parser-help" id="parserHelp">自动识别天天采配及常见文字型表格。扫描件需先 OCR；无框线、合并单元格和多行内容请核对转换结果。</div>
         <div class="set-row">
           <div class="set-item" style="flex:1; min-width:0;">
             <label>文件名</label>
@@ -448,7 +477,9 @@
 
 <script>
   const $ = s => document.querySelector(s);
-  let files = [], busy = false, layout = 'single', runQueue = [];
+  let files = [], busy = false, layout = 'single', parser = 'auto', strategy = 'auto', runQueue = [];
+  const PARSER_LABELS = { auto: '自动识别', generic: '通用表格', tiantian: '天天采配专用' };
+  const STRATEGY_LABELS = { auto: '自动', lines: '有框线', text: '无框线（文字对齐）' };
   let jobId = null, lastSeq = 0, resultUrl = null, resultName = null, polling = false, needCode = false;
 
   // 子路径部署（如 https://your-domain.com/ttqd/）时自动推导接口前缀；
@@ -541,6 +572,28 @@
   }
   // 手输口令时实时恢复按钮，不用刷新页面
   $('#accessCode').addEventListener('input', updateStartState);
+
+  function updateSettingsState() {
+    document.querySelectorAll('.settings input, .settings select, .settings button').forEach(el => {
+      el.disabled = busy;
+    });
+    $('#tableStrategy').disabled = busy || parser === 'tiantian';
+    $('#parserHelp').textContent = parser === 'tiantian'
+      ? '按天天采配 9 / 11 列模板还原价格与跨页内容。其他 PDF 表格请选择自动识别或通用表格。'
+      : (parser === 'generic' ? '按原始行列提取文字型表格，不套用采配模板。' : '自动识别天天采配及常见文字型表格。') +
+        '扫描件需先 OCR；无框线、合并单元格和多行内容请核对转换结果。';
+  }
+  $('#parserMode').addEventListener('change', e => {
+    if (busy) { e.target.value = parser; return; }
+    parser = e.target.value;
+    updateSettingsState();
+    invalidateResult('解析模式已变更');
+  });
+  $('#tableStrategy').addEventListener('change', e => {
+    if (busy) { e.target.value = strategy; return; }
+    strategy = e.target.value;
+    invalidateResult('表格识别方式已变更');
+  });
 
   // 转换输入一旦变化，上一次生成的结果文件就不再对应当前列表/设置。
   // 不失效的话，移除文件后点「下载结果」会把已删除的文件又下载出来。
@@ -659,6 +712,8 @@
       $('#confirmSummary').innerHTML =
         '已勾选 <b>' + n + '</b> 个 PDF · 输出：<b>' +
         (layout === 'single' ? '单工作表' : '多工作表') + '</b><br>' +
+        '解析：<b>' + PARSER_LABELS[parser] + '</b>' +
+        (parser === 'tiantian' ? '' : ' · 表格识别：<b>' + STRATEGY_LABELS[strategy] + '</b>') + '<br>' +
         '文件名：<b>' + esc($('#outName').value.trim() || '沿用原文件名') + '</b>';
       const mask = $('#confirmMask');
       mask.classList.add('show');
@@ -696,6 +751,7 @@
     if (busy) return;   // 弹框停留期间若已有任务启动，不再重复提交
 
     busy = true;
+    updateSettingsState();
     $('#btnStart').disabled = true;
     $('#btnStart').textContent = '转换中…';
     $('#btnFolder').disabled = true;
@@ -710,6 +766,8 @@
     const fd = new FormData();
     chosen.forEach(f => fd.append('files', f.file, f.name));
     fd.append('layout', layout);
+    fd.append('parser', parser);
+    fd.append('strategy', strategy);
     fd.append('name', $('#outName').value.trim());
 
     runQueue = chosen;
@@ -723,6 +781,8 @@
         if (res.status === 403) throw new Error('访问口令错误或未授权，请检查口令');
         if (res.status === 429) throw new Error('操作太频繁，请稍后再试（单 IP 限流）');
         if (res.status === 413) throw new Error('文件太大，超过上传上限');
+        const detail = await res.json().catch(() => null);
+        if (detail && typeof detail.msg === 'string') throw new Error(detail.msg);
         throw new Error('HTTP ' + res.status);
       }
       const data = await res.json();
@@ -741,6 +801,7 @@
 
   function finish(success) {
     busy = false;
+    updateSettingsState();
     $('#btnStart').textContent = '开始转换';
     $('#btnFolder').disabled = false;
     $('#bar').classList.remove('active');
@@ -850,7 +911,8 @@
       serviceOk = true;
       setReady();
       log('解析引擎就绪（网页版 ' + cfg.version + '）', 'ok');
-      log('单个文件最大 ' + cfg.maxUploadMB + ' MB · 请添加天天采配导出的 PDF 清单文件', 'dim');
+      log('每次上传合计最大 ' + cfg.maxUploadMB + ' MB · 支持天天采配和常见文字型 PDF 表格', 'dim');
+      log('扫描件需先 OCR；无框线、复杂合并单元格或多行内容请核对转换结果', 'dim');
     } catch (e) {
       serviceOk = false;
       setStatus('error', '服务连接失败：' + e.message);

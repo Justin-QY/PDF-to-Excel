@@ -1,6 +1,6 @@
-# 天天采配清单 PDF 转 Excel · 网页版
+# PDF 表格转 Excel · 网页版（兼容天天采配）
 
-把「天天采配」导出的商品清单 PDF，按原始分表结构转换成排好版的 Excel，通过浏览器访问，不需要安装客户端。
+把常见文字型 PDF 中的表格转换成 Excel，同时保留「天天采配」商品清单的专用识别与排版。通过浏览器上传，不需要安装客户端。
 
 > 需要 Windows 桌面客户端？那是另一个独立项目：[tiantian-caipei-pdf2excel](https://github.com/Justin-QY/tiantian-caipei-pdf2excel)
 
@@ -13,7 +13,10 @@
 ## 功能
 
 - 浏览器上传 / 拖放 / 添加整个文件夹，勾选要转换的文件
-- 表结构自动识别：中农/含费价（11 列）与品牌价（9 列）分别归位；跨页断行复原
+- 三种解析模式：自动识别 / 通用表格 / 天天采配专用
+- 通用表格支持不同列数、原始表头、有框线表格及按文字位置对齐的无框线表格
+- 同一页多个表格、多个 PDF 页面，按来源页标记表段，保留空单元格和原始文本
+- 天天采配专用：中农/含费价（11 列）与品牌价（9 列）分别归位；跨页断行复原
 - 两种输出：单工作表（多段连续排版，不冻结表头）/ 多工作表（每表独立冻结）
 - 自定义文件名；多个结果自动打包成 zip
 - 转换前确认框：列出勾选数量、输出方式、文件名，绿色「开始」/ 灰色「取消」
@@ -22,6 +25,30 @@
 - 上传的 PDF 转换完即删除；结果文件保留 30 分钟，可重复下载
 - 访问口令 + 按 IP 限流，适合挂到公网
 - 支持子路径部署，例如 `https://your-domain.com/ttqd/`，可与已有主站共存
+
+## 选择识别模式
+
+| 模式 | 适用情况 | 行为 |
+|---|---|---|
+| 自动识别（默认） | 不确定 PDF 类型 | 检查字段及矩形网格；匹配天天采配时使用专用模板，否则按通用表格提取 |
+| 通用表格 | 报价单、统计表、订单明细等其他文字型表格 | 按实际行列导出，不要求首列为序号，也不限制为 9 / 11 列 |
+| 天天采配专用 | 已知是原项目支持的清单 | 保留原有价格数值类型、字段映射、跨页续行修复和模板样式 |
+
+「表格识别」仅影响通用解析：**自动**会识别框线和表外的文字对齐表格；**有框线**只使用框线；**无框线**按文字位置推断列。当自动结果不理想时，可指定通用模式和识别方式重试。
+
+通用模式的单工作表会连续放置各表段；多工作表为每个识别到的表段创建工作表。表段标明来源页，不自动拼接跨页表格，也不删除重复表头。PDF 表格原始行全部保留，因此日志行数包含表头。专用模式的行数继续只统计商品数据。
+
+### 支持范围和核对事项
+
+- **文字型 PDF**：能够提取文字、有规则框线或清楚列对齐的表格适合转换。单纯把扫描图片放进 PDF 并不会产生可识别文字。
+- **扫描件 / 拍照件**：尚未集成 OCR；需先用其他工具完成 OCR，再尝试转换并检查文字位置。完全没有可提取表格时会报错；部分页面无法提取时，日志明确给出页码和警告。
+- **无框线表格**：列推断有不确定性，必须核对。列间距太小、对齐不一致、复杂分栏或倾斜文字可能无法识别或需要人工整理。
+- **合并单元格 / 多行文字**：框线能确定的矩形合并区域会保留；复杂结构仍需核对。不承诺完整复刻 PDF 的字体、颜色及版面。
+- **缺少外边框**：有框线识别可能只得到部分行列。检测到网格外延伸的线条或对齐文字时会提示可能遗漏；可切换「通用表格 → 无框线」重试并对照原文。
+- **数据类型**：通用模式将提取内容按文本保存，包括数字、日期、金额、前导零及 `=` 开头的内容，避免擅自改变编号、精度或执行公式。需要求和时，请在 Excel 中将相应列转换为数值。天天采配专用模式的价格列仍为数值。
+- **表格以外的内容**：正文、图片、图表、页眉和页脚不属于通用表格转换的输出目标；不应把识别成功理解为整页内容完整转存。
+
+原始天天采配文档若没有重复表头或结构有变化，自动模式可能保守选择通用模式；确认文件类型后可手动选择专用模式。
 
 ## 快速开始（Docker）
 
@@ -59,9 +86,12 @@ sudo docker compose up -d --build
 
 ```
 app.py                     Flask 路由、任务队列、口令校验、结果清理
-converter_core.py          PDF 解析 + Excel 排版（与桌面版共用）
+converter_core.py          模式选择、天天采配专用解析、Excel 导出
+generic_tables.py          通用框线 / 文字对齐表格提取、逐页警告
 static/index.html          单页前端（磨玻璃 UI、确认框、三态、日志）
 requirements.txt           flask / pdfplumber / openpyxl / waitress
+requirements-dev.txt       开发验证依赖（额外安装 reportlab）
+tests/                     自动生成真实 PDF 的转换及 Web 接口测试
 Dockerfile, docker-compose.yml
 deploy.sh                  裸机 systemd 部署
 init-env.sh                生成 .env 与随机口令
@@ -76,3 +106,43 @@ nginx-limits.conf.example  IP 限流 zone
 - 解析：pdfplumber；输出：openpyxl
 - 前端：原生 HTML/CSS/JS，`backdrop-filter` 磨玻璃
 - 部署：Docker Compose 或 systemd + nginx 反向代理
+
+## 本地运行及验证
+
+运行依赖没有增加；通用解析继续使用 `pdfplumber`，导出继续使用 `openpyxl`。升级已有服务时，将完整代码更新后重新构建容器即可，访问口令和 nginx 配置可以沿用：
+
+```bash
+docker compose up -d --build
+```
+
+开发环境可直接启动（`ACCESS_CODE`、`HOST`、`PORT` 按需配置）：
+
+```bash
+python -m venv .venv
+# 激活虚拟环境后
+python -m pip install -r requirements.txt
+python app.py
+```
+
+验证包含 30 项测试，使用程序生成的真实 PDF，覆盖通用提取、文字/前导零保留、原模板兼容、扫描页提示、缺边框警告和上传下载流程。当前验证未包含用户实际的其他格式 PDF：
+
+```bash
+python -m pip install -r requirements-dev.txt
+python -m unittest discover -s tests -v
+```
+
+Python 接口保留原有参数，新增两个可选参数：
+
+```python
+from converter_core import convert
+
+result = convert(
+    "input.pdf", "results",
+    layout_mode="separate",      # single / separate
+    parser_mode="auto",          # auto / tiantian / generic
+    table_strategy="auto",       # auto / lines / text
+)
+print(result["output"], result["warnings"])
+```
+
+Web 的 `POST /api/jobs` 仍使用 multipart 上传 `files`，新增可选表单字段 `parser` 和 `strategy`，取值与上述接口对应；省略时均为 `auto`。原有 `layout`、`name`、口令头和事件/下载接口保持不变。未知的识别模式或策略返回 HTTP 400。

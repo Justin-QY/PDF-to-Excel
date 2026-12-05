@@ -1,8 +1,8 @@
 # -*- coding: utf-8 -*-
 """
-天天采配清单-PDF转Excel —— 网页版（单端口 HTTP 服务）
+PDF 表格转 Excel —— 网页版（单端口 HTTP 服务，兼容天天采配）
 
-· 转换核心：converter_core.py（与 exe 版完全相同，未改动）
+· 转换核心：converter_core.py（专用模板及通用表格模式）
 · 前端：static/index.html
 · 上传的 PDF 转换完立即删除，结果文件保留 30 分钟后清理
 · 可选访问口令：环境变量 ACCESS_CODE
@@ -28,6 +28,8 @@ TMP_ROOT = os.path.join(tempfile.gettempdir(), "pdf2xlsx_web")
 ACCESS_CODE = os.environ.get("ACCESS_CODE", "").strip()
 MAX_UPLOAD_MB = int(os.environ.get("MAX_UPLOAD_MB", "50"))
 RESULT_TTL = int(os.environ.get("RESULT_TTL", "1800"))
+PARSER_LABELS = {"auto": "自动识别", "generic": "通用表格", "tiantian": "天天采配专用"}
+STRATEGY_LABELS = {"auto": "自动", "lines": "有框线", "text": "无框线"}
 
 app = Flask(__name__, static_folder=None)
 app.config["MAX_CONTENT_LENGTH"] = MAX_UPLOAD_MB * 1024 * 1024
@@ -59,7 +61,7 @@ def _unique_path(folder, name, used):
     return path
 
 
-def _worker(jid, pdfs, layout, custom):
+def _worker(jid, pdfs, layout, custom, parser="auto", strategy="auto"):
     job = _jobs.get(jid)
     if not job:
         return
@@ -73,8 +75,10 @@ def _worker(jid, pdfs, layout, custom):
     ok, fail, errs = 0, 0, []
 
     _emit(job, {"type": "log", "level": "dim",
-                "text": "本次转换 %d 个文件 · %s" %
-                        (n, "单工作表" if layout == "single" else "多工作表")})
+                "text": "本次转换 %d 个文件 · %s · %s%s" %
+                        (n, "单工作表" if layout == "single" else "多工作表",
+                         PARSER_LABELS[parser],
+                         "" if parser == "tiantian" else "（表格识别：%s）" % STRATEGY_LABELS[strategy])})
 
     for i, (orig, path) in enumerate(pdfs, 1):
         _emit(job, {"type": "file_state", "index": i - 1, "state": "run"})
@@ -89,12 +93,12 @@ def _worker(jid, pdfs, layout, custom):
             r = cc.convert(
                 path, jobdir, progress=prog,
                 log=lambda t: _emit(job, {"type": "log", "level": "dim", "text": "    " + t}),
-                layout_mode=layout)
+                layout_mode=layout, parser_mode=parser, table_strategy=strategy)
 
             stem = os.path.splitext(orig)[0]
             if custom:
                 stem = custom + "_" + stem if multi else custom
-            target = _unique_path(outdir, _safe_name(stem or "商品清单") + ".xlsx", used)
+            target = _unique_path(outdir, _safe_name(stem or "表格") + ".xlsx", used)
             shutil.move(r["output"], target)
             final_files.append(target)
 
@@ -165,7 +169,9 @@ def config():
     return jsonify(needCode=bool(ACCESS_CODE),
                    codeOk=(not ACCESS_CODE or supplied == ACCESS_CODE),
                    maxUploadMB=MAX_UPLOAD_MB,
-                   version="v1.5-web")
+                   version="v1.6-web",
+                   parserModes=list(PARSER_LABELS),
+                   tableStrategies=list(STRATEGY_LABELS))
 
 
 @app.post("/api/jobs")
@@ -182,6 +188,12 @@ def create_job():
     layout = request.form.get("layout", "single")
     if layout not in ("single", "separate"):
         layout = "single"
+    parser = request.form.get("parser", "auto")
+    strategy = request.form.get("strategy", "auto")
+    if parser not in PARSER_LABELS:
+        return jsonify(ok=False, msg="未知的解析模式：%s" % parser), 400
+    if strategy not in STRATEGY_LABELS:
+        return jsonify(ok=False, msg="未知的表格识别方式：%s" % strategy), 400
     custom = _safe_name(request.form.get("name", ""))
 
     jid = uuid.uuid4().hex[:12]
@@ -203,10 +215,11 @@ def create_job():
 
     job = {"events": [], "seq": 0, "busy": True, "dir": jobdir,
            "created": time.time(), "finished": None,
-           "result": None, "filename": None, "custom": custom}
+           "result": None, "filename": None, "custom": custom,
+           "parser": parser, "strategy": strategy}
     with _lock:
         _jobs[jid] = job
-    threading.Thread(target=_worker, args=(jid, pdfs, layout, custom), daemon=True).start()
+    threading.Thread(target=_worker, args=(jid, pdfs, layout, custom, parser, strategy), daemon=True).start()
     return jsonify(ok=True, id=jid)
 
 
@@ -260,7 +273,7 @@ if __name__ == "__main__":
     threads = int(os.environ.get("THREADS", "4"))
     if not ACCESS_CODE:
         print("!!! 警告：ACCESS_CODE 未设置，服务无口令对外开放 !!!", flush=True)
-    print("天天采配清单-PDF转Excel 网页版 http://%s:%d" % (host, port), flush=True)
+    print("PDF 表格转 Excel 网页版 http://%s:%d" % (host, port), flush=True)
 
     if os.environ.get("DEV_SERVER") == "1":
         # 本地调试才用 Flask 自带服务器

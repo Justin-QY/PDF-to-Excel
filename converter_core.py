@@ -1,6 +1,6 @@
 # -*- coding: utf-8 -*-
 """
-天天采配商品清单 PDF → 标准格式 Excel  —— 转换核心
+PDF 表格 → Excel 转换核心（通用表格 + 天天采配专用模板）
 
 自动完成：
   1. 基于矩形网格 + 文字坐标重建表格（不依赖 pdf 表格识别，页尾行不会丢）
@@ -12,11 +12,17 @@
 
 import os
 import re
+import math
+import unicodedata
 from collections import Counter
 
 import pdfplumber
 from openpyxl import Workbook
 from openpyxl.styles import Font, PatternFill, Alignment, Border, Side
+from openpyxl.cell.cell import ILLEGAL_CHARACTERS_RE
+from openpyxl.utils import get_column_letter
+
+from generic_tables import GenericTableError, extract_tables
 
 # ============================ 模板样式（克隆参考文件） ============================
 HEADERS = ["序号", "编码", "品名", "规格", "产地", "单位", "采价地点",
@@ -44,6 +50,8 @@ A_RIGHT = Alignment(horizontal="right", vertical="center")
 PUBLIC_COLS = 7                     # 前 7 列（序号~采价地点）为各区块公共列
 SUPPORTED_TABLE_COLS = {11, 9}
 OUTPUT_MODE = "single"              # "single" or "separate"
+PARSER_MODES = {"auto", "tiantian", "generic"}
+TABLE_STRATEGIES = {"auto", "lines", "text"}
 PLACEHOLDER = ("", "？", "?", "-", "—", "/", "\\")
 
 
@@ -457,10 +465,8 @@ def guess_output_name(pdf_path, header=None):
 
 
 # ============================ 对外主入口 ============================
-def convert(pdf_path, out_dir, progress=None, log=None, layout_mode=None):
-    """转换单个 PDF，返回结果字典"""
-    log = log or (lambda *_: None)
-    log(f"开始解析：{os.path.basename(pdf_path)}")
+def _convert_tiantian(pdf_path, out_dir, progress, log, layout_mode):
+    """原有专用模板转换，保持价格类型、断行修复和排版行为。"""
     recs, blocks, header = extract_records(pdf_path, progress, log)
 
     for bi, b in enumerate(blocks, 1):
@@ -471,7 +477,7 @@ def convert(pdf_path, out_dir, progress=None, log=None, layout_mode=None):
     out_name = guess_output_name(pdf_path, header)
     out_path = os.path.join(out_dir, out_name)
     mode = layout_mode or OUTPUT_MODE
-    last_row = build_workbook(view, header, out_path, layout_mode=mode)
+    build_workbook(view, header, out_path, layout_mode=mode)
 
     log(f"  已导出：{out_name}（数据 {len(view)} 行）")
     return {
@@ -481,5 +487,204 @@ def convert(pdf_path, out_dir, progress=None, log=None, layout_mode=None):
         "blocks": blocks,
         "header": header,
         "layout_mode": mode,
+        "parser_mode": "tiantian",
         "warnings": [f"区块{i+1} 序号缺号 {b['missing']}" for i, b in enumerate(blocks) if b["missing"]],
     }
+
+
+def _matches_tiantian(pdf_path, progress=None):
+    """保守选择旧模板：每个非空页均需匹配字段及矩形列网格。
+
+    仅有 9 / 11 列或标题里出现天天采配都不够；混合其他格式的文件
+    走通用解析，以免旧解析器跳过页面或把其他字段当价格清空。
+    """
+    try:
+        with pdfplumber.open(pdf_path) as pdf:
+            found = False
+            for i, page in enumerate(pdf.pages):
+                if progress:
+                    progress(i, max(len(pdf.pages), 1), f"检查模板第 {i + 1}/{len(pdf.pages)} 页")
+                # Mixed image/text documents must take the path that reports
+                # possible unconverted scan regions, rather than skip them silently.
+                if any((im["x1"] - im["x0"]) * (im["bottom"] - im["top"])
+                       > page.width * page.height * 0.1 for im in page.images):
+                    return False
+                words = page.extract_words()
+                if not words:
+                    return False
+                xs_c, ys_c = _grid(page)
+                xs, ys = sorted(_pick(xs_c)), sorted(_pick(ys_c))
+                nc = len(xs) - 1
+                if nc not in SUPPORTED_TABLE_COLS or len(ys) < 2:
+                    return False
+                cols, rows = list(zip(xs[:-1], xs[1:])), list(zip(ys[:-1], ys[1:]))
+                cells = {}
+                for word in words:
+                    xm, ym = (word["x0"] + word["x1"]) / 2, (word["top"] + word["bottom"]) / 2
+                    ci = next((j for j, (lo, hi) in enumerate(cols) if lo <= xm < hi), None)
+                    ri = next((j for j, (lo, hi) in enumerate(rows) if lo <= ym < hi), None)
+                    if ci is not None and ri is not None:
+                        cells.setdefault((ri, ci), []).append(word)
+                expected = _table_headers(nc)
+                matched = False
+                for ri in sorted({r for r, _ in cells}):
+                    values = []
+                    for ci in range(nc):
+                        ordered = sorted(cells.get((ri, ci), []),
+                                         key=lambda w: (round(w["top"]), w["x0"]))
+                        values.append(re.sub(r"\s+", "", "".join(w["text"] for w in ordered)))
+                    if "序号" in values and values != expected:
+                        return False
+                    matched = matched or values == expected
+                if not matched:
+                    return False
+                found = True
+                page.close()
+            return found
+    except Exception:
+        # The actual parser reports unreadable/encrypted PDF errors consistently.
+        return False
+
+
+def _display_width(text):
+    return max((sum(2 if unicodedata.east_asian_width(c) in "WF" else 1
+                    for c in line) for line in str(text or "").split("\n")), default=0)
+
+
+def _write_generic_workbook(tables, out_path, layout_mode):
+    """不猜测表头或数据类型；PDF 值均作为字面文本写入。"""
+    wb = Workbook()
+    wb.active.title = "PDF表格"
+    body_font = Font(name="微软雅黑", size=10, color="FF243449")
+    body_alignment = Alignment(horizontal="left", vertical="top", wrap_text=True)
+    rule = Border(bottom=Side(style="hair", color="FFE1E7EF"))
+    band = PatternFill(fill_type="solid", fgColor="FFF4F7FB")
+    cursor = 1
+    warnings = []
+    widths = {}
+    for index, table in enumerate(tables, 1):
+        rows, nc = table["rows"], table["ncol"]
+        if nc > 16384:
+            raise ConvertError(f"第 {table['page']} 页表格超过 Excel 的 16384 列限制。")
+        if layout_mode == "separate":
+            ws = wb.active if index == 1 else wb.create_sheet()
+            ws.title = f"第{table['page']}页_表{index}"[:31]
+            cursor = 1
+        else:
+            ws = wb.active
+        data_start = cursor + 2
+        if data_start + len(rows) - 1 > 1048576:
+            raise ConvertError("表格超过 Excel 的 1048576 行限制，请改用多工作表或拆分 PDF。")
+        method = "有框线" if table["strategy"] == "lines" else "文字对齐"
+        ws.cell(cursor, 1, f"表格 {index} · 第 {table['page']} 页 · {nc} 列 · {method}")
+        if nc > 1:
+            ws.merge_cells(start_row=cursor, start_column=1, end_row=cursor, end_column=nc)
+        marker = ws.cell(cursor, 1)
+        marker.font = Font(name="微软雅黑", size=11, bold=True, color="FFFFFFFF")
+        marker.fill = FILL_TITLE
+        marker.alignment = Alignment(horizontal="left", vertical="center")
+        ws.row_dimensions[cursor].height = 26
+
+        sheet_widths = widths.setdefault(ws.title, {})
+        for ri, row in enumerate(rows):
+            for ci in range(nc):
+                value = row[ci] if ci < len(row) else None
+                if value is not None:
+                    value = str(value)
+                    if len(value) > 32767 or ILLEGAL_CHARACTERS_RE.search(value):
+                        raise ConvertError(f"第 {table['page']} 页表格第 {ri + 1} 行第 {ci + 1} 列"
+                                           "包含 Excel 无法保存的过长文本或控制字符，请检查源文件。")
+                cell = ws.cell(data_start + ri, ci + 1, value)
+                # openpyxl otherwise treats leading '=' as a formula and '#N/A' as an error.
+                if value is not None:
+                    cell.data_type = "s"
+                cell.number_format = "@"
+                cell.font, cell.alignment, cell.border = body_font, body_alignment, rule
+                if ri % 2:
+                    cell.fill = band
+                sheet_widths[ci + 1] = max(sheet_widths.get(ci + 1, 12),
+                                           min(60, _display_width(value) + 2))
+
+        for r0, c0, r1, c1 in table.get("merges", []):
+            valid = (0 <= r0 <= r1 < len(rows) and 0 <= c0 <= c1 < nc)
+            if valid:
+                valid = all(not rows[r][c] for r in range(r0, r1 + 1)
+                            for c in range(c0, c1 + 1) if (r, c) != (r0, c0))
+            if not valid:
+                warnings.append(f"第 {table['page']} 页存在不确定的合并单元格，已保留各单元格内容供核对。")
+                continue
+            ws.merge_cells(start_row=data_start + r0, start_column=c0 + 1,
+                           end_row=data_start + r1, end_column=c1 + 1)
+        # Freeze only the source label, not an assumed first-row header.
+        ws.freeze_panes = "A3" if layout_mode == "separate" else None
+        ws.sheet_view.showGridLines = False
+        ws.sheet_properties.pageSetUpPr.fitToPage = True
+        ws.page_setup.orientation = "landscape"
+        ws.page_setup.paperSize = ws.PAPERSIZE_A4
+        ws.page_setup.fitToWidth, ws.page_setup.fitToHeight = 1, 0
+        cursor = data_start + len(rows) + 2
+
+    for ws in wb:
+        sheet_widths = widths[ws.title]
+        for ci, width in sheet_widths.items():
+            ws.column_dimensions[get_column_letter(ci)].width = width
+        for row in ws.iter_rows():
+            if ws.row_dimensions[row[0].row].height is not None:
+                continue
+            lines = max((sum(max(1, math.ceil(_display_width(line) /
+                         max(1, sheet_widths.get(cell.column, 12) - 2)))
+                         for line in str(cell.value or "").split("\n"))
+                         for cell in row), default=1)
+            ws.row_dimensions[row[0].row].height = min(409, max(18, lines * 15))
+    wb.properties.title = "PDF 表格提取"
+    wb.properties.description = "按来源页保留表格；所有提取值按文本保存，未经自动类型转换。"
+    wb.save(out_path)
+    return warnings
+
+
+def _convert_generic(pdf_path, out_dir, progress, log, layout_mode, table_strategy):
+    try:
+        tables, warnings = extract_tables(pdf_path, strategy=table_strategy, progress=progress, log=log)
+    except GenericTableError as exc:
+        raise ConvertError(str(exc)) from exc
+    out_path = os.path.join(out_dir, guess_output_name(pdf_path))
+    warnings = list(warnings) + _write_generic_workbook(tables, out_path, layout_mode)
+    blocks = [{"ncol": t["ncol"], "rows": len(t["rows"]), "p0": t["page"],
+               "p1": t["page"], "strategy": t["strategy"]} for t in tables]
+    rows = sum(b["rows"] for b in blocks)
+    log(f"  已导出：{os.path.basename(out_path)}（{len(tables)} 个表段 / 原始表格 {rows} 行，含表头）")
+    return {"pdf": pdf_path, "output": out_path, "rows": rows, "blocks": blocks,
+            "header": {"title": os.path.splitext(os.path.basename(pdf_path))[0]},
+            "layout_mode": layout_mode, "parser_mode": "generic", "table_strategy": table_strategy,
+            "warnings": list(dict.fromkeys(warnings))}
+
+
+def convert(pdf_path, out_dir, progress=None, log=None, layout_mode=None,
+            parser_mode="auto", table_strategy="auto"):
+    """转换一个 PDF。auto 保守匹配天天采配，否则按实际表格结构导出。"""
+    mode = layout_mode or OUTPUT_MODE
+    if mode not in ("single", "separate"):
+        raise ConvertError(f"未知的输出方式：{mode}")
+    if parser_mode not in PARSER_MODES:
+        raise ConvertError(f"未知的识别模式：{parser_mode}")
+    if table_strategy not in TABLE_STRATEGIES:
+        raise ConvertError(f"未知的表格识别策略：{table_strategy}")
+    log = log or (lambda *_: None)
+    log(f"开始解析：{os.path.basename(pdf_path)}")
+    os.makedirs(out_dir, exist_ok=True)
+    selected = parser_mode
+    if selected == "auto":
+        selected = "tiantian" if _matches_tiantian(pdf_path, progress) else "generic"
+        log("自动识别结果：" + ("天天采配专用模板" if selected == "tiantian" else "通用 PDF 表格"))
+    if selected == "tiantian":
+        try:
+            return _convert_tiantian(pdf_path, out_dir, progress, log, mode)
+        except ConvertError as exc:
+            if parser_mode != "auto":
+                raise
+            warning = f"专用模板无法完整解析，已改用通用模式：{exc}"
+            log(warning)
+            result = _convert_generic(pdf_path, out_dir, progress, log, mode, table_strategy)
+            result["warnings"].insert(0, warning)
+            return result
+    return _convert_generic(pdf_path, out_dir, progress, log, mode, table_strategy)
