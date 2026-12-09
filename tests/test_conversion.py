@@ -71,6 +71,21 @@ class ConversionTests(unittest.TestCase):
                 self.assertEqual("thin", side.style, cell.coordinate)
                 self.assertEqual("FF000000", side.color.rgb, cell.coordinate)
 
+    def test_short_pdf_rules_inside_cells_become_visible_underscores(self):
+        source = self.folder / "underscores.pdf"
+        pdf = new_pdf(source)
+        rows = [["Code", "Price", "Average"]]
+        draw_table(pdf, rows, widths=[100, 100, 100])
+        # The source uses a short rule instead of underscore characters.
+        pdf.line(140, 545, 165, 545)
+        pdf.save()
+
+        _, workbook = self.convert(source, parser_mode="generic",
+                                   table_strategy="lines")
+        values = [cell.value for row in workbook.active for cell in row
+                  if isinstance(cell.value, str)]
+        self.assertTrue(any("_____" in value for value in values), values)
+
     def test_blank_cells_keep_column_positions(self):
         source = self.folder / "blanks.pdf"
         rows = [["A", "B", "C", "D"],

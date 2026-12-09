@@ -43,6 +43,64 @@ def _text_style(chars):
     }
 
 
+def _value_with_underlines(page, cell, value):
+    """Turn short decorative PDF rules inside a cell back into underscore text."""
+    x0, top, x1, bottom = cell
+    segments = [
+        line for line in page.lines
+        if (abs(line.get("top", 0) - line.get("bottom", 1)) < 0.2
+            and 2.5 < line["x1"] - line["x0"] < 42
+            and x0 - 1 <= line["x0"] and line["x1"] <= x1 + 1
+            and top + 2 < line["top"] < bottom - 2)
+    ]
+    if not segments:
+        return value
+    chars = [
+        char for char in page.chars
+        if char.get("text", "").strip()
+        and x0 - 1 <= (char["x0"] + char["x1"]) / 2 <= x1 + 1
+        and top - 1 <= (char["top"] + char["bottom"]) / 2 <= bottom + 1
+    ]
+    if not chars:
+        widths = [max(2, round((line["x1"] - line["x0"]) / 5)) for line in segments]
+        return " ".join("_" * width for width in widths)
+
+    lines = []
+    for char_line in _word_lines(chars):
+        line_top = min(char["top"] for char in char_line)
+        line_bottom = max(char["bottom"] for char in char_line)
+        line_segments = [
+            segment for segment in segments
+            if line_top - 2 <= segment["top"] <= line_bottom + 2
+        ]
+        size = median(float(char.get("size") or 10) for char in char_line)
+        median_width = median(max(1, char["x1"] - char["x0"]) for char in char_line)
+        tokens = [
+            (char["x0"], 0, char["text"], char["x1"])
+            for char in char_line
+        ]
+        for segment in line_segments:
+            width = max(
+                2,
+                min(12, round((segment["x1"] - segment["x0"]) /
+                              max(4.0, size * 0.48))),
+            )
+            tokens.append((segment["x0"], 1, "_" * width, segment["x1"]))
+        tokens.sort(key=lambda token: (token[0], token[1]))
+        rendered, previous_right = [], None
+        for token_x, _, text, token_right in tokens:
+            if (rendered and previous_right is not None
+                    and token_x - previous_right > max(2.2, median_width * 0.55)
+                    and rendered[-1] != " "):
+                rendered.append(" ")
+            rendered.append(text)
+            previous_right = max(previous_right or token_right, token_right)
+        line = "".join(rendered).strip()
+        if line:
+            lines.append(line)
+    return "\n".join(lines) if lines else value
+
+
 def _ruled_tables(page, number):
     found = []
     settings = {"vertical_strategy": "lines", "horizontal_strategy": "lines",
@@ -65,7 +123,8 @@ def _ruled_tables(page, number):
                     continue
                 r0, r1 = ys.index(cell[1]), ys.index(cell[3]) - 1
                 c0, c1 = xs.index(cell[0]), xs.index(cell[2]) - 1
-                rows[r0][c0] = value.strip() if value and value.strip() else None
+                value = value.strip() if value and value.strip() else None
+                rows[r0][c0] = _value_with_underlines(page, cell, value)
                 boxes[r0][c0] = (cell[0], cell[1], cell[2], cell[3])
                 styles[r0][c0] = _text_style(
                     char for char in page.chars
