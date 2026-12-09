@@ -5,6 +5,7 @@ columns separated by visible horizontal whitespace; their interpretation is
 deliberately reported as heuristic. No OCR or guessed cross-page row merging.
 """
 
+from collections import Counter
 from statistics import median
 
 import pdfplumber
@@ -20,6 +21,28 @@ def _inside(word, bbox):
     return bbox[0] - 1 <= x <= bbox[2] + 1 and bbox[1] - 1 <= y <= bbox[3] + 1
 
 
+def _text_style(chars):
+    """Return compact font hints while keeping the source geometry in control."""
+    visible = [char for char in chars if char.get("text", "").strip()]
+    if not visible:
+        return {"font": None, "size": None, "bold": False}
+    fonts = Counter(char.get("fontname") or "" for char in visible)
+    font = fonts.most_common(1)[0][0]
+    size = median(float(char.get("size") or 10) for char in visible)
+    folded = font.casefold()
+    return {
+        "font": font,
+        "size": round(size, 2),
+        "bold": any(word in folded for word in ("bold", "heavy", "black")),
+        "text_bbox": (
+            min(char["x0"] for char in visible),
+            min(char["top"] for char in visible),
+            max(char["x1"] for char in visible),
+            max(char["bottom"] for char in visible),
+        ),
+    }
+
+
 def _ruled_tables(page, number):
     found = []
     settings = {"vertical_strategy": "lines", "horizontal_strategy": "lines",
@@ -32,6 +55,8 @@ def _ruled_tables(page, number):
         if len(xs) < 3 or len(ys) < 2:
             continue
         rows = [[None] * (len(xs) - 1) for _ in range(len(ys) - 1)]
+        boxes = [[None] * (len(xs) - 1) for _ in range(len(ys) - 1)]
+        styles = [[None] * (len(xs) - 1) for _ in range(len(ys) - 1)]
         merges = []
         extracted = table.extract(x_tolerance=3, y_tolerance=3)
         for source_row, values in zip(table.rows, extracted):
@@ -41,12 +66,21 @@ def _ruled_tables(page, number):
                 r0, r1 = ys.index(cell[1]), ys.index(cell[3]) - 1
                 c0, c1 = xs.index(cell[0]), xs.index(cell[2]) - 1
                 rows[r0][c0] = value.strip() if value and value.strip() else None
+                boxes[r0][c0] = (cell[0], cell[1], cell[2], cell[3])
+                styles[r0][c0] = _text_style(
+                    char for char in page.chars
+                    if cell[0] - 1 <= (char["x0"] + char["x1"]) / 2 <= cell[2] + 1
+                    and cell[1] - 1 <= (char["top"] + char["bottom"]) / 2 <= cell[3] + 1
+                )
                 if r0 != r1 or c0 != c1:
                     merges.append((r0, c0, r1, c1))
         if not any(value for row in rows for value in row):
             continue
         found.append({"page": number, "rows": rows, "ncol": len(xs) - 1,
-                      "bbox": tuple(table.bbox), "strategy": "lines", "merges": merges})
+                      "bbox": tuple(table.bbox), "strategy": "lines",
+                      "merges": list(dict.fromkeys(merges)),
+                      "row_edges": ys, "col_edges": xs,
+                      "boxes": boxes, "styles": styles})
     return found
 
 
@@ -102,6 +136,8 @@ def _text_candidate(lines, number):
     if len(columns) < 2:
         return None
     rows, supports = [], [0] * len(columns)
+    boxes = [[None] * len(columns) for _ in lines]
+    styles = [[None] * len(columns) for _ in lines]
     for line in lines:
         row = [None] * len(columns)
         for part in line:
@@ -110,6 +146,13 @@ def _text_candidate(lines, number):
             if ci is None or row[ci] is not None:
                 return None
             row[ci] = part["text"]
+            boxes[len(rows)][ci] = (part["x0"], part["top"], part["x1"], part["bottom"])
+            styles[len(rows)][ci] = {
+                "font": None,
+                "size": round(max(1, part["bottom"] - part["top"]), 2),
+                "bold": False,
+                "text_bbox": (part["x0"], part["top"], part["x1"], part["bottom"]),
+            }
             supports[ci] += 1
         rows.append(row)
     # At least two column positions must recur, including for short tables.
@@ -117,10 +160,30 @@ def _text_candidate(lines, number):
         return None
     if sum(sum(bool(value) for value in row) >= 2 for row in rows) < 2:
         return None
-    return {"page": number, "rows": rows, "ncol": len(columns),
-            "bbox": (min(p["x0"] for p in parts), min(p["top"] for p in parts),
-                     max(p["x1"] for p in parts), max(p["bottom"] for p in parts)),
-            "strategy": "text", "merges": []}
+    xs = [left for left, _ in columns] + [columns[-1][1]]
+    line_bounds = [
+        (min(part["top"] for part in line), max(part["bottom"] for part in line))
+        for line in lines
+    ]
+    ys = [line_bounds[0][0]]
+    ys.extend(
+        (line_bounds[index][1] + line_bounds[index + 1][0]) / 2
+        for index in range(len(line_bounds) - 1)
+    )
+    ys.append(line_bounds[-1][1])
+    return {
+        "page": number,
+        "rows": rows,
+        "ncol": len(columns),
+        "bbox": (min(p["x0"] for p in parts), min(p["top"] for p in parts),
+                 max(p["x1"] for p in parts), max(p["bottom"] for p in parts)),
+        "strategy": "text",
+        "merges": [],
+        "row_edges": ys,
+        "col_edges": xs,
+        "boxes": boxes,
+        "styles": styles,
+    }
 
 
 def _aligned_tables(words, number):
@@ -211,8 +274,58 @@ def _possibly_incomplete_grid(page, tables, words):
     return False
 
 
-def extract_tables(pdf_path, strategy="auto", progress=None, log=None):
-    """Return (tables, warnings), retaining all detected source table rows.
+def _page_details(page, number, tables, words):
+    """Snapshot source text and rules outside tables for a faithful page export."""
+    chars = [char for char in page.chars if char.get("text", "").strip()]
+    outside_words = [word for word in words
+                     if not any(_inside(word, table["bbox"]) for table in tables)]
+    blocks = []
+    for line in _word_lines(outside_words):
+        line_chars = [
+            char for char in chars
+            if min(word["top"] for word in line) - 2
+            <= (char["top"] + char["bottom"]) / 2
+            <= max(word["bottom"] for word in line) + 2
+        ]
+        for part in _chunks(line):
+            part_chars = [
+                char for char in line_chars
+                if part["x0"] - 1 <= (char["x0"] + char["x1"]) / 2 <= part["x1"] + 1
+            ]
+            text = part["text"].strip()
+            if not text:
+                continue
+            blocks.append({
+                "text": text,
+                "bbox": (part["x0"], part["top"], part["x1"], part["bottom"]),
+                "style": _text_style(part_chars),
+            })
+
+    edges = []
+    for edge in page.edges:
+        orientation = edge.get("orientation")
+        if orientation not in ("h", "v"):
+            continue
+        edges.append({
+            "orientation": orientation,
+            "x0": float(edge["x0"]),
+            "x1": float(edge["x1"]),
+            "top": float(edge["top"]),
+            "bottom": float(edge["bottom"]),
+            "width": float(edge.get("linewidth") or 0.75),
+        })
+    return {
+        "number": number,
+        "width": float(page.width),
+        "height": float(page.height),
+        "tables": tables,
+        "text_blocks": blocks,
+        "edges": edges,
+    }
+
+
+def _extract_document(pdf_path, strategy="auto", progress=None, log=None):
+    """Return page geometry, retained table rows and conversion warnings.
 
     Each table has page (one-based), rows, ncol, bbox, strategy and optional
     zero-based inclusive merges. Pages without usable tables are never silent.
@@ -220,7 +333,7 @@ def extract_tables(pdf_path, strategy="auto", progress=None, log=None):
     if strategy not in ("auto", "lines", "text"):
         raise GenericTableError(f"未知的表格识别策略：{strategy}")
     log = log or (lambda *_: None)
-    tables, warnings = [], []
+    tables, pages, warnings = [], [], []
     try:
         with pdfplumber.open(pdf_path) as pdf:
             if not pdf.pages:
@@ -251,7 +364,8 @@ def extract_tables(pdf_path, strategy="auto", progress=None, log=None):
                     warnings.append(f"第 {index} 页表格边框可能不完整，检测到网格外延伸的线条或对齐文字，"
                                     "可能有行或列未提取；请核对原 PDF，并尝试“无框线 / 文字对齐”策略重新转换。")
                 if not page_tables:
-                    warnings.append(f"第 {index} 页未识别到可用表格，该页未转换；请检查表格边框或尝试其他识别策略。")
+                    warnings.append(f"第 {index} 页未识别到可用表格，已保留表外文字；"
+                                    "请检查表格边框或尝试其他识别策略。")
                 else:
                     for table in page_tables:
                         log(f"  第 {index} 页：{table['ncol']} 列 / {len(table['rows'])} 行"
@@ -259,6 +373,7 @@ def extract_tables(pdf_path, strategy="auto", progress=None, log=None):
                     if any(table["strategy"] == "text" for table in page_tables):
                         warnings.append(f"第 {index} 页含按文字对齐推断的表格，请核对列划分；多行单元格和复杂表头可能需要手动整理。")
                     tables.extend(page_tables)
+                pages.append(_page_details(page, index, page_tables, words))
                 if page.images and any((im["x1"] - im["x0"]) * (im["bottom"] - im["top"])
                                        > page.width * page.height * 0.1 for im in page.images):
                     warnings.append(f"第 {index} 页含较大的图片区域；图片内的表格未进行 OCR，请核对是否有遗漏。")
@@ -273,4 +388,17 @@ def extract_tables(pdf_path, strategy="auto", progress=None, log=None):
                                 + (" " + details if details else ""))
     if progress:
         progress(1, 1, f"已提取 {len(tables)} 个表段")
+    return pages, tables, warnings
+
+
+def extract_pages(pdf_path, strategy="auto", progress=None, log=None):
+    """Return source pages with tables plus the flattened table list and warnings."""
+    return _extract_document(pdf_path, strategy=strategy, progress=progress, log=log)
+
+
+def extract_tables(pdf_path, strategy="auto", progress=None, log=None):
+    """Compatibility wrapper returning only the flattened table list and warnings."""
+    _, tables, warnings = _extract_document(
+        pdf_path, strategy=strategy, progress=progress, log=log
+    )
     return tables, warnings

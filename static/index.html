@@ -404,7 +404,7 @@
             </select>
           </div>
         </div>
-        <div class="set-tip parser-help" id="parserHelp">自动识别天天采配及常见文字型表格。扫描件需先 OCR；无框线、合并单元格和多行内容请核对转换结果。</div>
+        <div class="set-tip parser-help" id="parserHelp">天天采配使用专用模板；其他 PDF 按原页面还原表格、合并单元格、行列尺寸和表外文字。扫描件需先 OCR。</div>
         <div class="set-row">
           <div class="set-item" style="flex:1; min-width:0;">
             <label>文件名</label>
@@ -580,8 +580,8 @@
     $('#tableStrategy').disabled = busy || parser === 'tiantian';
     $('#parserHelp').textContent = parser === 'tiantian'
       ? '按天天采配 9 / 11 列模板还原价格与跨页内容。其他 PDF 表格请选择自动识别或通用表格。'
-      : (parser === 'generic' ? '按原始行列提取文字型表格，不套用采配模板。' : '自动识别天天采配及常见文字型表格。') +
-        '扫描件需先 OCR；无框线、合并单元格和多行内容请核对转换结果。';
+      : (parser === 'generic' ? '按原 PDF 页面还原表格、合并单元格、行列尺寸、线条和表外文字，不套用采配模板。' : '天天采配使用专用模板；其他 PDF 按原页面细节还原。') +
+        '扫描件需先 OCR；无框线表格请核对列划分。';
   }
   $('#parserMode').addEventListener('change', e => {
     if (busy) { e.target.value = parser; return; }

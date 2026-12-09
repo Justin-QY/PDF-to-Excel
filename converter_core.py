@@ -12,8 +12,6 @@ PDF 表格 → Excel 转换核心（通用表格 + 天天采配专用模板）
 
 import os
 import re
-import math
-import unicodedata
 from collections import Counter
 
 import pdfplumber
@@ -21,8 +19,9 @@ from openpyxl import Workbook
 from openpyxl.styles import Font, PatternFill, Alignment, Border, Side
 from openpyxl.cell.cell import ILLEGAL_CHARACTERS_RE
 from openpyxl.utils import get_column_letter
+from openpyxl.worksheet.pagebreak import Break
 
-from generic_tables import GenericTableError, extract_tables
+from generic_tables import GenericTableError, extract_pages
 
 # ============================ 模板样式（克隆参考文件） ============================
 HEADERS = ["序号", "编码", "品名", "规格", "产地", "单位", "采价地点",
@@ -546,114 +545,323 @@ def _matches_tiantian(pdf_path, progress=None):
         return False
 
 
-def _display_width(text):
-    return max((sum(2 if unicodedata.east_asian_width(c) in "WF" else 1
-                    for c in line) for line in str(text or "").split("\n")), default=0)
+def _layout_positions(values, tolerance=0.35):
+    """Collapse PDF coordinates only when they represent the same visual edge."""
+    positions = []
+    for value in sorted(float(value) for value in values):
+        if not positions or value - positions[-1] > tolerance:
+            positions.append(value)
+    if len(positions) < 2:
+        positions.append(positions[0] + 1 if positions else 1)
+    return positions
 
 
-def _write_generic_workbook(tables, out_path, layout_mode):
-    """不猜测表头或数据类型；PDF 值均作为字面文本写入。"""
+def _layout_index(positions, value):
+    return min(range(len(positions)), key=lambda index: abs(positions[index] - value))
+
+
+def _page_positions(page):
+    xs, ys = [], []
+    for table in page["tables"]:
+        xs.extend(table.get("col_edges", []))
+        ys.extend(table.get("row_edges", []))
+        for row in table.get("boxes", []):
+            for box in row:
+                if box:
+                    xs.extend((box[0], box[2]))
+                    ys.extend((box[1], box[3]))
+    table_x = [value for table in page["tables"]
+               for value in table.get("col_edges", [])]
+    table_left = min(table_x) if table_x else None
+    table_right = max(table_x) if table_x else None
+
+    def add_outside_x(value):
+        if (table_left is None or value < table_left - 0.5
+                or value > table_right + 0.5):
+            xs.append(value)
+
+    for block in page.get("text_blocks", []):
+        x0, top, x1, bottom = block["bbox"]
+        ys.extend((top, bottom))
+        size = block.get("style", {}).get("size") or 10
+        add_outside_x(x0 - size * 0.5)
+        add_outside_x(x1 + size * 0.5)
+        ys.extend((top - size * 0.12, bottom + size * 0.12))
+    for edge in page.get("edges", []):
+        add_outside_x(edge["x0"])
+        add_outside_x(edge["x1"])
+        ys.extend((edge["top"], edge["bottom"]))
+    return _layout_positions(xs), _layout_positions(ys)
+
+
+def _source_font(style):
+    raw = (style or {}).get("font") or ""
+    leaf = raw.split("+")[-1].casefold()
+    if "yahei" in leaf:
+        name = "Microsoft YaHei"
+    elif "simsun" in leaf or "song" in leaf or "fangsong" in leaf:
+        name = "FangSong"
+    elif "arial" in leaf:
+        name = "Arial"
+    elif "helvetica" in leaf:
+        name = "Helvetica"
+    elif "calibri" in leaf:
+        name = "Calibri"
+    else:
+        name = "Microsoft YaHei"
+    size = float((style or {}).get("size") or 10)
+    return Font(name=name, size=max(6, min(48, size)),
+                bold=bool((style or {}).get("bold")), color="FF000000")
+
+
+def _layout_alignment(inner, outer, font_size):
+    left = max(0, inner[0] - outer[0])
+    right = max(0, outer[2] - inner[2])
+    top = max(0, inner[1] - outer[1])
+    bottom = max(0, outer[3] - inner[3])
+    tolerance = max(2.0, font_size * 0.45)
+    if abs(left - right) <= tolerance:
+        horizontal = "center"
+    elif right < left * 0.65:
+        horizontal = "right"
+    else:
+        horizontal = "left"
+    if abs(top - bottom) <= tolerance:
+        vertical = "center"
+    elif bottom < top * 0.65:
+        vertical = "bottom"
+    else:
+        vertical = "top"
+    return Alignment(horizontal=horizontal, vertical=vertical, wrap_text=True)
+
+
+def _ensure_row_capacity(ws, row_start, row_end, font_size):
+    required = max(15, font_size * 1.32)
+    current = sum(ws.row_dimensions[row].height or 15
+                  for row in range(row_start, row_end + 1))
+    if current >= required:
+        return
+    extra = (required - current) / max(1, row_end - row_start + 1)
+    for row in range(row_start, row_end + 1):
+        ws.row_dimensions[row].height = min(
+            409, (ws.row_dimensions[row].height or 15) + extra
+        )
+
+
+def _safe_layout_value(value, page_number, row_index, column_index):
+    if value is None:
+        return None
+    value = str(value)
+    if len(value) > 32767 or ILLEGAL_CHARACTERS_RE.search(value):
+        raise ConvertError(
+            f"第 {page_number} 页表格第 {row_index + 1} 行第 {column_index + 1} 列"
+            "包含 Excel 无法保存的过长文本或控制字符，请检查源文件。"
+        )
+    return value
+
+
+def _write_layout_text(ws, row_start, row_end, col_start, col_end, value,
+                       style, outer_box):
+    cell = ws.cell(row_start, col_start,
+                   _safe_layout_value(value, 0, 0, 0))
+    if value is not None:
+        cell.data_type = "s"
+    cell.number_format = "@"
+    cell.font = _source_font(style)
+    inner = (style or {}).get("text_bbox") or outer_box
+    alignment = _layout_alignment(inner, outer_box,
+                                  float((style or {}).get("size") or 10))
+    alignment.wrap_text = "\n" in str(value or "")
+    cell.alignment = alignment
+    if row_end > row_start or col_end > col_start:
+        ws.merge_cells(start_row=row_start, start_column=col_start,
+                       end_row=row_end, end_column=col_end)
+    _ensure_row_capacity(ws, row_start, row_end,
+                         float((style or {}).get("size") or 10))
+    return cell
+
+
+def _merge_border_side(border, **sides):
+    return Border(left=sides.get("left", border.left),
+                  right=sides.get("right", border.right),
+                  top=sides.get("top", border.top),
+                  bottom=sides.get("bottom", border.bottom))
+
+
+def _apply_page_edge(ws, edge, xs, ys, row_base):
+    style = "medium" if edge["width"] >= 1.1 else "thin"
+    color = Side(style=style, color="FF000000")
+    if edge["orientation"] == "h":
+        boundary = _layout_index(ys, edge["top"])
+        col_start = _layout_index(xs, edge["x0"]) + 1
+        col_end = _layout_index(xs, edge["x1"])
+        row = row_base + boundary - 1 if boundary else row_base
+        side_name = "bottom" if boundary else "top"
+        for column in range(col_start, col_end + 1):
+            cell = ws.cell(row, column)
+            setattr(cell, "border",
+                    _merge_border_side(cell.border, **{side_name: color}))
+    else:
+        boundary = _layout_index(xs, edge["x0"])
+        row_start = row_base + _layout_index(ys, edge["top"])
+        row_end = row_base + _layout_index(ys, edge["bottom"]) - 1
+        column = boundary if boundary else 1
+        side_name = "right" if boundary else "left"
+        for row in range(row_start, row_end + 1):
+            cell = ws.cell(row, column)
+            setattr(cell, "border",
+                    _merge_border_side(cell.border, **{side_name: color}))
+
+
+def _write_layout_page(ws, page, ys, global_xs, row_base, page_number):
+    claimed = []
+
+    def overlaps(row_start, row_end, col_start, col_end):
+        return any(not (row_end < top or row_start > bottom
+                         or col_end < left or col_start > right)
+                   for top, bottom, left, right in claimed)
+
+    for table in page["tables"]:
+        if table["ncol"] > 16384:
+            raise ConvertError(f"第 {page_number} 页表格超过 Excel 的 16384 列限制。")
+        grid = Border(left=Side(style="thin", color="FF000000"),
+                      right=Side(style="thin", color="FF000000"),
+                      top=Side(style="thin", color="FF000000"),
+                      bottom=Side(style="thin", color="FF000000"))
+        for row_index, row_boxes in enumerate(table.get("boxes", [])):
+            for column_index, box in enumerate(row_boxes):
+                if not box:
+                    continue
+                col_start = _layout_index(global_xs, box[0]) + 1
+                col_end = _layout_index(global_xs, box[2])
+                row_start = row_base + _layout_index(ys, box[1])
+                row_end = row_base + _layout_index(ys, box[3]) - 1
+                value = table["rows"][row_index][column_index]
+                style = table.get("styles", [])[row_index][column_index]
+                cell = _write_layout_text(
+                    ws, row_start, row_end, col_start, col_end,
+                    _safe_layout_value(value, page_number, row_index, column_index),
+                    style, box,
+                )
+                cell.border = grid
+                claimed.append((row_start, row_end, col_start, col_end))
+
+    for block in page.get("text_blocks", []):
+        x0, top, x1, bottom = block["bbox"]
+        size = float(block.get("style", {}).get("size") or 10)
+        start_index = _layout_index(global_xs, x0 - size * 0.5)
+        end_index = _layout_index(global_xs, x1 + size * 0.5)
+        if start_index:
+            start_index -= 1
+        if end_index < len(global_xs) - 1:
+            end_index += 1
+        col_start = start_index + 1
+        col_end = end_index
+        row_start = row_base + _layout_index(ys, top)
+        row_end = row_base + _layout_index(ys, bottom) - 1
+        if overlaps(row_start, row_end, col_start, col_end):
+            col_start = _layout_index(global_xs, x0) + 1
+            col_end = _layout_index(global_xs, x1)
+        if overlaps(row_start, row_end, col_start, col_end):
+            continue
+        _write_layout_text(ws, row_start, row_end, col_start, col_end,
+                           block["text"], block["style"], block["bbox"])
+        claimed.append((row_start, row_end, col_start, col_end))
+
+    for edge in page.get("edges", []):
+        _apply_page_edge(ws, edge, global_xs, ys, row_base)
+
+
+def _set_sheet_page_setup(ws, landscape, fit_height=1):
+    ws.sheet_view.showGridLines = False
+    ws.sheet_properties.pageSetUpPr.fitToPage = True
+    ws.page_setup.orientation = "landscape" if landscape else "portrait"
+    ws.page_setup.paperSize = ws.PAPERSIZE_A4
+    ws.page_setup.fitToWidth, ws.page_setup.fitToHeight = 1, fit_height
+    ws.page_margins.left = ws.page_margins.right = 0.25
+    ws.page_margins.top = ws.page_margins.bottom = 0.35
+
+
+def _set_column_widths(ws, positions):
+    for index, (left, right) in enumerate(zip(positions, positions[1:]), 1):
+        pixels = max(1, (right - left) * 96 / 72)
+        ws.column_dimensions[get_column_letter(index)].width = max(0.12, (pixels - 5) / 7)
+
+
+def _set_row_heights(ws, positions, row_base):
+    for index, (top, bottom) in enumerate(zip(positions, positions[1:])):
+        ws.row_dimensions[row_base + index].height = max(1, min(409, bottom - top))
+
+
+def _write_generic_workbook(pages, out_path, layout_mode):
+    """Rebuild generic PDF pages with their own coordinates, text and rules."""
     wb = Workbook()
-    wb.active.title = "PDF表格"
-    body_font = Font(name="微软雅黑", size=10, color="FF243449")
-    body_alignment = Alignment(horizontal="left", vertical="top", wrap_text=True)
-    rule = Border(bottom=Side(style="hair", color="FFE1E7EF"))
-    ruled_grid = Border(left=Side(style="thin", color="FF000000"),
-                        right=Side(style="thin", color="FF000000"),
-                        top=Side(style="thin", color="FF000000"),
-                        bottom=Side(style="thin", color="FF000000"))
-    band = PatternFill(fill_type="solid", fgColor="FFF4F7FB")
-    cursor = 1
-    warnings = []
-    widths = {}
-    for index, table in enumerate(tables, 1):
-        rows, nc = table["rows"], table["ncol"]
-        if nc > 16384:
-            raise ConvertError(f"第 {table['page']} 页表格超过 Excel 的 16384 列限制。")
-        if layout_mode == "separate":
-            ws = wb.active if index == 1 else wb.create_sheet()
-            ws.title = f"第{table['page']}页_表{index}"[:31]
-            cursor = 1
-        else:
-            ws = wb.active
-        data_start = cursor + 2
-        if data_start + len(rows) - 1 > 1048576:
-            raise ConvertError("表格超过 Excel 的 1048576 行限制，请改用多工作表或拆分 PDF。")
-        method = "有框线" if table["strategy"] == "lines" else "文字对齐"
-        ws.cell(cursor, 1, f"表格 {index} · 第 {table['page']} 页 · {nc} 列 · {method}")
-        if nc > 1:
-            ws.merge_cells(start_row=cursor, start_column=1, end_row=cursor, end_column=nc)
-        marker = ws.cell(cursor, 1)
-        marker.font = Font(name="微软雅黑", size=11, bold=True, color="FFFFFFFF")
-        marker.fill = FILL_TITLE
-        marker.alignment = Alignment(horizontal="left", vertical="center")
-        ws.row_dimensions[cursor].height = 26
+    pages = [page for page in pages if page["tables"] or page["text_blocks"]]
+    if not pages:
+        raise ConvertError("PDF 中没有可输出到 Excel 的内容。")
+    page_coordinates = [_page_positions(page) for page in pages]
+    all_x = _layout_positions(
+        value for page_xs, _ in page_coordinates for value in page_xs
+    )
+    if len(all_x) - 1 > 16384:
+        raise ConvertError("PDF 页面细节超过 Excel 的列数限制，请拆分页面后重试。")
 
-        sheet_widths = widths.setdefault(ws.title, {})
-        for ri, row in enumerate(rows):
-            for ci in range(nc):
-                value = row[ci] if ci < len(row) else None
-                if value is not None:
-                    value = str(value)
-                    if len(value) > 32767 or ILLEGAL_CHARACTERS_RE.search(value):
-                        raise ConvertError(f"第 {table['page']} 页表格第 {ri + 1} 行第 {ci + 1} 列"
-                                           "包含 Excel 无法保存的过长文本或控制字符，请检查源文件。")
-                cell = ws.cell(data_start + ri, ci + 1, value)
-                # openpyxl otherwise treats leading '=' as a formula and '#N/A' as an error.
-                if value is not None:
-                    cell.data_type = "s"
-                cell.number_format = "@"
-                border = ruled_grid if table["strategy"] == "lines" else rule
-                cell.font, cell.alignment, cell.border = body_font, body_alignment, border
-                if ri % 2:
-                    cell.fill = band
-                sheet_widths[ci + 1] = max(sheet_widths.get(ci + 1, 12),
-                                           min(60, _display_width(value) + 2))
+    if layout_mode == "single":
+        ws = wb.active
+        ws.title = "PDF还原页"
+        _set_column_widths(ws, all_x)
+        row_cursor = 1
+        for index, (page, (page_xs, page_ys)) in enumerate(
+                zip(pages, page_coordinates), 1):
+            if row_cursor + len(page_ys) - 2 > 1048576:
+                raise ConvertError("PDF 内容超过 Excel 的行数限制，请使用多工作表或拆分 PDF。")
+            _set_row_heights(ws, page_ys, row_cursor)
+            _write_layout_page(ws, page, page_ys, all_x,
+                               row_cursor, page["number"])
+            if index < len(pages):
+                row_cursor += len(page_ys) - 1
+                ws.row_dimensions[row_cursor].height = 12
+                ws.row_breaks.append(Break(id=row_cursor))
+                row_cursor += 1
+        _set_sheet_page_setup(ws, pages[0]["width"] >= pages[0]["height"],
+                              fit_height=0)
+    else:
+        used_titles = set()
+        first_sheet = True
+        for page, (page_xs, page_ys) in zip(pages, page_coordinates):
+            base = f"PDF第{page['number']}页"
+            title, suffix = base, 2
+            while title in used_titles:
+                title = f"{base}_{suffix}"
+                suffix += 1
+            used_titles.add(title)
+            ws = wb.active if first_sheet else wb.create_sheet()
+            first_sheet = False
+            ws.title = title[:31]
+            _set_column_widths(ws, page_xs)
+            _set_row_heights(ws, page_ys, 1)
+            _write_layout_page(ws, page, page_ys, page_xs, 1,
+                               page["number"])
+            _set_sheet_page_setup(ws, page["width"] >= page["height"])
 
-        for r0, c0, r1, c1 in table.get("merges", []):
-            valid = (0 <= r0 <= r1 < len(rows) and 0 <= c0 <= c1 < nc)
-            if valid:
-                valid = all(not rows[r][c] for r in range(r0, r1 + 1)
-                            for c in range(c0, c1 + 1) if (r, c) != (r0, c0))
-            if not valid:
-                warnings.append(f"第 {table['page']} 页存在不确定的合并单元格，已保留各单元格内容供核对。")
-                continue
-            ws.merge_cells(start_row=data_start + r0, start_column=c0 + 1,
-                           end_row=data_start + r1, end_column=c1 + 1)
-        # Freeze only the source label, not an assumed first-row header.
-        ws.freeze_panes = "A3" if layout_mode == "separate" else None
-        ws.sheet_view.showGridLines = False
-        ws.sheet_properties.pageSetUpPr.fitToPage = True
-        ws.page_setup.orientation = "landscape"
-        ws.page_setup.paperSize = ws.PAPERSIZE_A4
-        ws.page_setup.fitToWidth, ws.page_setup.fitToHeight = 1, 0
-        cursor = data_start + len(rows) + 2
-
-    for ws in wb:
-        sheet_widths = widths[ws.title]
-        for ci, width in sheet_widths.items():
-            ws.column_dimensions[get_column_letter(ci)].width = width
-        for row in ws.iter_rows():
-            if ws.row_dimensions[row[0].row].height is not None:
-                continue
-            lines = max((sum(max(1, math.ceil(_display_width(line) /
-                         max(1, sheet_widths.get(cell.column, 12) - 2)))
-                         for line in str(cell.value or "").split("\n"))
-                         for cell in row), default=1)
-            ws.row_dimensions[row[0].row].height = min(409, max(18, lines * 15))
-    wb.properties.title = "PDF 表格提取"
-    wb.properties.description = "按来源页保留表格；所有提取值按文本保存，未经自动类型转换。"
+    wb.properties.title = "PDF 页面还原"
+    wb.properties.description = (
+        "通用 PDF 按来源页的文字、表格、合并关系、行列尺寸和线条还原；"
+        "所有提取值按文本保存，未经自动类型转换。"
+    )
     wb.save(out_path)
-    return warnings
+    return []
 
 
 def _convert_generic(pdf_path, out_dir, progress, log, layout_mode, table_strategy):
     try:
-        tables, warnings = extract_tables(pdf_path, strategy=table_strategy, progress=progress, log=log)
+        pages, tables, warnings = extract_pages(
+            pdf_path, strategy=table_strategy, progress=progress, log=log
+        )
     except GenericTableError as exc:
         raise ConvertError(str(exc)) from exc
     out_path = os.path.join(out_dir, guess_output_name(pdf_path))
-    warnings = list(warnings) + _write_generic_workbook(tables, out_path, layout_mode)
+    warnings = list(warnings) + _write_generic_workbook(pages, out_path, layout_mode)
     blocks = [{"ncol": t["ncol"], "rows": len(t["rows"]), "p0": t["page"],
                "p1": t["page"], "strategy": t["strategy"]} for t in tables]
     rows = sum(b["rows"] for b in blocks)

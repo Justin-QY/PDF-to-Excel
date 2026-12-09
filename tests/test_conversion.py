@@ -25,9 +25,12 @@ class ConversionTests(unittest.TestCase):
         return [list(row) for sheet in workbook for row in sheet.iter_rows(values_only=True)]
 
     def assert_source_rows(self, workbook, expected):
-        actual = self.rows(workbook)
+        actual = [
+            tuple(value for value in row if value not in (None, ""))
+            for row in self.rows(workbook)
+        ]
         for row in expected:
-            wanted = [value if value != "" else None for value in row]
+            wanted = tuple(value for value in row if value not in (None, ""))
             self.assertIn(wanted, actual)
 
     def test_ruled_cjk_arbitrary_columns_preserve_literal_values(self):
@@ -59,12 +62,14 @@ class ConversionTests(unittest.TestCase):
         _, workbook = self.convert(source, parser_mode="generic",
                                    table_strategy="lines")
         sheet = workbook.active
-        for coordinate in ("A3", "B3", "C4"):
-            cell = sheet[coordinate]
+        cells = [next(cell for row in sheet for cell in row
+                      if cell.value == value)
+                 for value in ("Code", "Product", "Amount", "001")]
+        for cell in cells:
             for side in (cell.border.left, cell.border.right,
                          cell.border.top, cell.border.bottom):
-                self.assertEqual("thin", side.style, coordinate)
-                self.assertEqual("FF000000", side.color.rgb, coordinate)
+                self.assertEqual("thin", side.style, cell.coordinate)
+                self.assertEqual("FF000000", side.color.rgb, cell.coordinate)
 
     def test_blank_cells_keep_column_positions(self):
         source = self.folder / "blanks.pdf"
@@ -144,7 +149,7 @@ class ConversionTests(unittest.TestCase):
         result, workbook = self.convert(source, parser_mode="generic",
                                         table_strategy="text", layout_mode="separate")
         self.assertEqual(2, len(result["blocks"]))
-        self.assertEqual(2, len(workbook.sheetnames))
+        self.assertEqual(1, len(workbook.sheetnames))
         for group in groups:
             self.assert_source_rows(workbook, group)
 
@@ -200,9 +205,37 @@ class ConversionTests(unittest.TestCase):
         self.assertEqual(2, len(result["blocks"]))
         self.assert_source_rows(workbook, ruled)
         self.assert_source_rows(workbook, borderless)
-        actual = self.rows(workbook)
+        actual = [
+            tuple(value for value in row if value not in (None, ""))
+            for row in self.rows(workbook)
+        ]
         for row in ruled + borderless:
-            self.assertEqual(1, actual.count(row), row)
+            wanted = tuple(value for value in row if value not in (None, ""))
+            self.assertEqual(1, actual.count(wanted), row)
+
+    def test_generic_export_restores_page_text_and_geometry(self):
+        source = self.folder / "page-layout.pdf"
+        rows = [["Code", "Product", "Count"],
+                ["001", "Tea", "2"],
+                ["002", "Rice", "4"]]
+        pdf = new_pdf(source)
+        pdf.setFont(FONT, 18)
+        pdf.drawCentredString(300, 610, "Monthly report")
+        draw_table(pdf, rows, x=40, top=560, widths=[180, 220, 120])
+        pdf.setFont(FONT, 10)
+        pdf.drawString(40, 430, "Note: values are preliminary.")
+        pdf.save()
+
+        result, workbook = self.convert(
+            source, parser_mode="generic", layout_mode="separate"
+        )
+        self.assertEqual(["PDF第1页"], workbook.sheetnames)
+        self.assert_source_rows(workbook, rows)
+        values = [cell.value for row in workbook.active for cell in row]
+        self.assertIn("Monthly report", values)
+        self.assertIn("Note: values are preliminary.", values)
+        self.assertEqual(1, len(result["blocks"]))
+        self.assertGreater(workbook.active.max_row, len(rows) + 2)
 
     def test_ruled_merged_header_keeps_content_and_span(self):
         source = self.folder / "merged-header.pdf"
@@ -268,7 +301,7 @@ class ConversionTests(unittest.TestCase):
         pdf.showPage()
         draw_table(pdf, groups[2], top=570)
         pdf.save()
-        for layout, sheet_count in (("single", 1), ("separate", 3)):
+        for layout, sheet_count in (("single", 1), ("separate", 2)):
             with self.subTest(layout=layout):
                 result, workbook = self.convert(source, layout_mode=layout, parser_mode="generic")
                 self.assertEqual(sheet_count, len(workbook.sheetnames))
