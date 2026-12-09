@@ -558,6 +558,10 @@ def _write_generic_workbook(tables, out_path, layout_mode):
     body_font = Font(name="微软雅黑", size=10, color="FF243449")
     body_alignment = Alignment(horizontal="left", vertical="top", wrap_text=True)
     rule = Border(bottom=Side(style="hair", color="FFE1E7EF"))
+    ruled_grid = Border(left=Side(style="thin", color="FF000000"),
+                        right=Side(style="thin", color="FF000000"),
+                        top=Side(style="thin", color="FF000000"),
+                        bottom=Side(style="thin", color="FF000000"))
     band = PatternFill(fill_type="solid", fgColor="FFF4F7FB")
     cursor = 1
     warnings = []
@@ -599,7 +603,8 @@ def _write_generic_workbook(tables, out_path, layout_mode):
                 if value is not None:
                     cell.data_type = "s"
                 cell.number_format = "@"
-                cell.font, cell.alignment, cell.border = body_font, body_alignment, rule
+                border = ruled_grid if table["strategy"] == "lines" else rule
+                cell.font, cell.alignment, cell.border = body_font, body_alignment, border
                 if ri % 2:
                     cell.fill = band
                 sheet_widths[ci + 1] = max(sheet_widths.get(ci + 1, 12),

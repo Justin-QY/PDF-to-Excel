@@ -51,6 +51,21 @@ class ConversionTests(unittest.TestCase):
                        if cell.value == "00123")
         self.assertEqual("s", literal.data_type)
 
+    def test_ruled_generic_export_keeps_grid_borders(self):
+        source = self.folder / "ruled-borders.pdf"
+        rows = [["Code", "Product", "Amount"],
+                ["001", "Green tea", "12.50"]]
+        save_one_table(source, rows)
+        _, workbook = self.convert(source, parser_mode="generic",
+                                   table_strategy="lines")
+        sheet = workbook.active
+        for coordinate in ("A3", "B3", "C4"):
+            cell = sheet[coordinate]
+            for side in (cell.border.left, cell.border.right,
+                         cell.border.top, cell.border.bottom):
+                self.assertEqual("thin", side.style, coordinate)
+                self.assertEqual("FF000000", side.color.rgb, coordinate)
+
     def test_blank_cells_keep_column_positions(self):
         source = self.folder / "blanks.pdf"
         rows = [["A", "B", "C", "D"],
