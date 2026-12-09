@@ -75,14 +75,15 @@
   curl -s http://127.0.0.1:8765/api/config  本机直连自检
   sudo nginx -T | grep ttqd                  看当前生效的 nginx 片段
 
-  升级通用表格版本（v1.6）：
-    更新 app.py、converter_core.py、generic_tables.py、static/index.html，
+  升级通用表格与 OCR 版本（v1.7）：
+    更新 app.py、converter_core.py、generic_tables.py、scan_tables.py、
+    ocr_engine.py、requirements.txt、Dockerfile、static/index.html，
     推荐直接使用完整项目代码，保留服务器自己的 .env。
-    generic_tables.py 是新增必需模块，漏传会导致服务无法启动。
+    scan_tables.py 和 ocr_engine.py 是新增必需模块，漏传会导致扫描件无法转换。
     运行 sudo docker compose up -d --build，浏览器刷新后可选择
     “自动识别 / 通用表格 / 天天采配专用”。
-    运行依赖、访问口令及 nginx 配置无需因本次升级而改变。
-    本版不含 OCR；扫描件和不规则表格的适用范围请见 README.md。
+    OCR 模型、OpenCV 和 ONNX Runtime 会在镜像构建时安装；访问口令及
+    nginx 配置无需改变。扫描件首次识别会多几秒模型初始化时间。
 
 五、改访问口令
   1. 编辑 /opt/ttqd/.env 里的 ACCESS_CODE

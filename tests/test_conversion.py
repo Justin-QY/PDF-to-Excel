@@ -1,11 +1,14 @@
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 from openpyxl import load_workbook
 
 import converter_core as cc
-from tests.pdf_fixtures import FONT, draw_scan, draw_table, new_pdf, save_one_table
+from tests.pdf_fixtures import (
+    FONT, draw_scan, draw_table, new_pdf, save_one_table,
+)
 
 
 class ConversionTests(unittest.TestCase):
@@ -408,6 +411,10 @@ class ConversionTests(unittest.TestCase):
         result, workbook = self.convert(source)
         self.assertEqual("generic", result["parser_mode"])
         self.assert_source_rows(workbook, rows)
+        self.assert_source_rows(workbook, [["Code", "Item", "Count"],
+                                           ["001", "Tea", "2"]])
+        self.assertIn("Scanned Items", [value for row in self.rows(workbook)
+                                        for value in row if value])
         self.assertTrue(any("OCR" in warning and "1" in warning for warning in result["warnings"]),
                         result["warnings"])
 
@@ -426,16 +433,23 @@ class ConversionTests(unittest.TestCase):
         self.assert_source_rows(workbook, legacy)
         self.assert_source_rows(workbook, general)
 
-    def test_scanned_only_pdf_recommends_ocr(self):
+    def test_scanned_only_pdf_uses_local_ocr(self):
         source = self.folder / "scanned.pdf"
         pdf = new_pdf(source)
         draw_scan(pdf)
         pdf.save()
-        with self.assertRaisesRegex(cc.ConvertError, "OCR|扫描"):
-            cc.convert(str(source), str(self.folder))
-        self.assertFalse(source.with_suffix(".xlsx").exists())
+        result, workbook = self.convert(source, parser_mode="generic")
+        self.assertEqual("generic", result["parser_mode"])
+        self.assert_source_rows(workbook, [
+            ["Code", "Item", "Count"],
+            ["001", "Tea", "2"],
+        ])
+        self.assertIn("Scanned Items", [value for row in self.rows(workbook)
+                                        for value in row if value])
+        self.assertTrue(any("OCR" in warning for warning in result["warnings"]),
+                        result["warnings"])
 
-    def test_mixed_scanned_and_text_pages_warn_about_omissions(self):
+    def test_mixed_scanned_and_text_pages_both_convert(self):
         source = self.folder / "mixed.pdf"
         pdf = new_pdf(source)
         rows = [["Item", "Count"], ["Tea", "2"]]
@@ -445,9 +459,23 @@ class ConversionTests(unittest.TestCase):
         pdf.save()
         result, workbook = self.convert(source)
         self.assert_source_rows(workbook, rows)
+        self.assert_source_rows(workbook, [["Code", "Item", "Count"],
+                                           ["001", "Tea", "2"]])
+        self.assertIn("Scanned Items", [value for row in self.rows(workbook)
+                                        for value in row if value])
         self.assertTrue(any("2" in warning and ("OCR" in warning or "扫描" in warning
                                                 or "文字" in warning)
                             for warning in result["warnings"]), result["warnings"])
+
+    def test_text_pdf_does_not_invoke_ocr(self):
+        source = self.folder / "text-fast-path.pdf"
+        rows = [["Code", "Item"], ["001", "Tea"]]
+        save_one_table(source, rows)
+        with patch("ocr_engine.recognize",
+                   side_effect=AssertionError("OCR should be lazy")):
+            result, workbook = self.convert(source, parser_mode="generic")
+        self.assert_source_rows(workbook, rows)
+        self.assertFalse(any("OCR" in warning for warning in result["warnings"]))
 
     def test_blank_page_is_reported_in_partial_conversion(self):
         source = self.folder / "with-blank-page.pdf"

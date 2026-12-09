@@ -662,6 +662,10 @@ def _safe_layout_value(value, page_number, row_index, column_index):
 
 def _write_layout_text(ws, row_start, row_end, col_start, col_end, value,
                        style, outer_box):
+    # OCR boxes can map two adjacent edges to the same sparse layout position.
+    # Keep the text in its top-left cell instead of creating an invalid range.
+    row_end = max(row_start, row_end)
+    col_end = max(col_start, col_end)
     cell = ws.cell(row_start, col_start,
                    _safe_layout_value(value, 0, 0, 0))
     if value is not None:
@@ -762,6 +766,7 @@ def _write_layout_page(ws, page, ys, global_xs, row_base, page_number):
         if overlaps(row_start, row_end, col_start, col_end):
             col_start = _layout_index(global_xs, x0) + 1
             col_end = _layout_index(global_xs, x1)
+            col_end = max(col_start, col_end)
         if overlaps(row_start, row_end, col_start, col_end):
             continue
         _write_layout_text(ws, row_start, row_end, col_start, col_end,

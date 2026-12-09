@@ -1,8 +1,8 @@
 """Extract common text-PDF tables without domain-specific column assumptions.
 
 Ruled tables use pdfplumber's geometric cells. Borderless tables require repeated
-columns separated by visible horizontal whitespace; their interpretation is
-deliberately reported as heuristic. No OCR or guessed cross-page row merging.
+columns separated by visible horizontal whitespace. Image-only pages use local
+line detection followed by OCR inside the recovered cells.
 """
 
 from collections import Counter
@@ -383,6 +383,35 @@ def _page_details(page, number, tables, words):
     }
 
 
+def _large_image_regions(page):
+    threshold = page.width * page.height * 0.1
+    return [
+        (float(image["x0"]), float(image["top"]),
+         float(image["x1"]), float(image["bottom"]))
+        for image in page.images
+        if (image["x1"] - image["x0"]) * (image["bottom"] - image["top"])
+        > threshold
+    ]
+
+
+def _bbox_overlap(left, right):
+    overlap = max(0, min(left[2], right[2]) - max(left[0], right[0]))
+    overlap *= max(0, min(left[3], right[3]) - max(left[1], right[1]))
+    area = max(1, (left[2] - left[0]) * (left[3] - left[1]))
+    return overlap / area
+
+
+def _scan_page(page, index, image_regions):
+    """Recover raster tables through geometry first and OCR second."""
+    try:
+        from scan_tables import ScanTableError, extract_scanned_page
+        return extract_scanned_page(page, index, image_regions=image_regions), None
+    except ScanTableError as exc:
+        return None, str(exc)
+    except Exception as exc:
+        return None, f"扫描件 OCR 处理失败：{exc}"
+
+
 def _extract_document(pdf_path, strategy="auto", progress=None, log=None):
     """Return page geometry, retained table rows and conversion warnings.
 
@@ -400,9 +429,36 @@ def _extract_document(pdf_path, strategy="auto", progress=None, log=None):
             for index, page in enumerate(pdf.pages, 1):
                 if progress:
                     progress(index - 1, len(pdf.pages), f"提取第 {index}/{len(pdf.pages)} 页表格")
-                if not any(char.get("text", "").strip() for char in page.chars):
+                page_chars = [char for char in page.chars
+                              if char.get("text", "").strip()]
+                large_images = _large_image_regions(page)
+                if not page_chars:
                     if page.images:
-                        warnings.append(f"第 {index} 页没有可提取的文字，可能是扫描件，需先进行 OCR；该页未转换。")
+                        scanned, scan_error = _scan_page(
+                            page, index, large_images or None
+                        )
+                        if scanned:
+                            scan_tables, scan_blocks, scan_edges, scan_warnings, _ = scanned
+                            if scan_tables:
+                                tables.extend(scan_tables)
+                                for table in scan_tables:
+                                    log(
+                                        f"  第 {index} 页：OCR {table['ncol']} 列 / "
+                                        f"{len(table['rows'])} 行"
+                                    )
+                                pages.append({
+                                    "number": index,
+                                    "width": float(page.width),
+                                    "height": float(page.height),
+                                    "tables": scan_tables,
+                                    "text_blocks": scan_blocks,
+                                    "edges": scan_edges,
+                                })
+                            warnings.extend(scan_warnings)
+                        else:
+                            warnings.append(
+                                f"第 {index} 页扫描件 OCR 未完成：{scan_error}；该页未转换。"
+                            )
                     else:
                         warnings.append(f"第 {index} 页为空白页或文字已转为图形，没有可提取的表格；该页未转换。")
                     page.close()
@@ -418,6 +474,23 @@ def _extract_document(pdf_path, strategy="auto", progress=None, log=None):
                         if page_tables:
                             warnings.append(f"第 {index} 页未找到可用的无框线表格，"
                                             "检测到框线表格，已自动按框线提取；请核对转换结果。")
+                scan_blocks, scan_edges = [], []
+                if large_images:
+                    scanned, scan_error = _scan_page(page, index, large_images)
+                    if scanned:
+                        scan_tables, scan_blocks, scan_edges, scan_warnings, _ = scanned
+                        for table in scan_tables:
+                            if not any(
+                                _bbox_overlap(table["bbox"], existing["bbox"]) >= 0.35
+                                for existing in page_tables
+                            ):
+                                page_tables.append(table)
+                        warnings.extend(scan_warnings)
+                    elif scan_error:
+                        warnings.append(
+                            f"第 {index} 页图片区域 OCR 未完成：{scan_error}；"
+                            "请核对图片内表格是否遗漏。"
+                        )
                 page_tables.sort(key=lambda table: (table["bbox"][1], table["bbox"][0]))
                 if _possibly_incomplete_grid(page, page_tables, words):
                     warnings.append(f"第 {index} 页表格边框可能不完整，检测到网格外延伸的线条或对齐文字，"
@@ -427,15 +500,20 @@ def _extract_document(pdf_path, strategy="auto", progress=None, log=None):
                                     "请检查表格边框或尝试其他识别策略。")
                 else:
                     for table in page_tables:
+                        strategy_label = {
+                            "lines": "有框线",
+                            "text": "文字对齐",
+                            "ocr": "OCR",
+                        }[table["strategy"]]
                         log(f"  第 {index} 页：{table['ncol']} 列 / {len(table['rows'])} 行"
-                            f"（{'有框线' if table['strategy'] == 'lines' else '文字对齐'}）")
+                            f"（{strategy_label}）")
                     if any(table["strategy"] == "text" for table in page_tables):
                         warnings.append(f"第 {index} 页含按文字对齐推断的表格，请核对列划分；多行单元格和复杂表头可能需要手动整理。")
                     tables.extend(page_tables)
-                pages.append(_page_details(page, index, page_tables, words))
-                if page.images and any((im["x1"] - im["x0"]) * (im["bottom"] - im["top"])
-                                       > page.width * page.height * 0.1 for im in page.images):
-                    warnings.append(f"第 {index} 页含较大的图片区域；图片内的表格未进行 OCR，请核对是否有遗漏。")
+                page_details = _page_details(page, index, page_tables, words)
+                page_details["text_blocks"].extend(scan_blocks)
+                page_details["edges"].extend(scan_edges)
+                pages.append(page_details)
                 page.close()
     except GenericTableError:
         raise
@@ -443,7 +521,8 @@ def _extract_document(pdf_path, strategy="auto", progress=None, log=None):
         raise GenericTableError(f"无法读取 PDF 表格：{exc}") from exc
     if not tables:
         details = "；".join(warnings[:5])
-        raise GenericTableError("未识别到可转换的文字表格。扫描件或图片 PDF 请先进行 OCR。"
+        raise GenericTableError("未识别到可转换的表格。请检查表格边框、扫描清晰度，"
+                                "或尝试其他识别策略。"
                                 + (" " + details if details else ""))
     if progress:
         progress(1, 1, f"已提取 {len(tables)} 个表段")

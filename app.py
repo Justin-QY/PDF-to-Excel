@@ -169,7 +169,7 @@ def config():
     return jsonify(needCode=bool(ACCESS_CODE),
                    codeOk=(not ACCESS_CODE or supplied == ACCESS_CODE),
                    maxUploadMB=MAX_UPLOAD_MB,
-                   version="v1.6-web",
+                   version="v1.7-web",
                    parserModes=list(PARSER_LABELS),
                    tableStrategies=list(STRATEGY_LABELS))
 

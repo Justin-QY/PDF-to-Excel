@@ -15,6 +15,7 @@ venv/
 *.jpg
 *.ico
 *.log
+ocr-model-cache/
 部署说明.txt
 nginx.conf.example
 deploy.sh

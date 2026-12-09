@@ -351,7 +351,7 @@
           <path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><path d="M14 2v6h6"/>
         </svg>
       </div>
-      <b>PDF 表格转 Excel</b><span>兼容天天采配 · v1.6</span>
+      <b>PDF 表格转 Excel</b><span>兼容天天采配 · v1.7</span>
     </div>
     <div class="spacer"></div>
     <div class="note-pill">文件转换完即删除 · 结果保留 30 分钟</div>
@@ -375,7 +375,7 @@
         </svg>
         <div class="txt">
           <p>点击选择 PDF，或 <em>拖放到这里</em> / 添加整个文件夹</p>
-          <small>支持多选 · 文字型 PDF 表格 · 扫描件请先进行 OCR</small>
+          <small>支持多选 · 文字型 / 扫描型 PDF 表格 · 本地 OCR</small>
         </div>
       </div>
       <input type="file" id="fileInput" multiple accept=".pdf,application/pdf" hidden>
@@ -404,7 +404,7 @@
             </select>
           </div>
         </div>
-        <div class="set-tip parser-help" id="parserHelp">天天采配使用专用模板；其他 PDF 按原页面还原表格、合并单元格、行列尺寸和表外文字。扫描件需先 OCR。</div>
+        <div class="set-tip parser-help" id="parserHelp">天天采配使用专用模板；其他 PDF 按原页面还原表格、合并单元格、行列尺寸和表外文字。扫描件自动本地 OCR。</div>
         <div class="set-row">
           <div class="set-item" style="flex:1; min-width:0;">
             <label>文件名</label>
@@ -581,7 +581,7 @@
     $('#parserHelp').textContent = parser === 'tiantian'
       ? '按天天采配 9 / 11 列模板还原价格与跨页内容。其他 PDF 表格请选择自动识别或通用表格。'
       : (parser === 'generic' ? '按原 PDF 页面还原表格、合并单元格、行列尺寸、线条和表外文字，不套用采配模板。' : '天天采配使用专用模板；其他 PDF 按原页面细节还原。') +
-        '扫描件需先 OCR；无框线表格请核对列划分。';
+        '扫描件自动本地 OCR；无框线表格请核对列划分。';
   }
   $('#parserMode').addEventListener('change', e => {
     if (busy) { e.target.value = parser; return; }
@@ -912,7 +912,7 @@
       setReady();
       log('解析引擎就绪（网页版 ' + cfg.version + '）', 'ok');
       log('每次上传合计最大 ' + cfg.maxUploadMB + ' MB · 支持天天采配和常见文字型 PDF 表格', 'dim');
-      log('扫描件需先 OCR；无框线、复杂合并单元格或多行内容请核对转换结果', 'dim');
+      log('扫描件自动本地 OCR；无框线、复杂合并单元格或多行内容请核对转换结果', 'dim');
     } catch (e) {
       serviceOk = false;
       setStatus('error', '服务连接失败：' + e.message);
