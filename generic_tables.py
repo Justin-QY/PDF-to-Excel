@@ -241,6 +241,11 @@ def extract_tables(pdf_path, strategy="auto", progress=None, log=None):
                     remaining_words = [word for word in words
                                        if not any(_inside(word, table["bbox"]) for table in page_tables)]
                     page_tables.extend(_aligned_tables(remaining_words, index))
+                    if strategy == "text" and not page_tables:
+                        page_tables = _ruled_tables(page, index)
+                        if page_tables:
+                            warnings.append(f"第 {index} 页未找到可用的无框线表格，"
+                                            "检测到框线表格，已自动按框线提取；请核对转换结果。")
                 page_tables.sort(key=lambda table: (table["bbox"][1], table["bbox"][0]))
                 if _possibly_incomplete_grid(page, page_tables, words):
                     warnings.append(f"第 {index} 页表格边框可能不完整，检测到网格外延伸的线条或对齐文字，"

@@ -93,6 +93,16 @@ class ConversionTests(unittest.TestCase):
         self.assert_source_rows(workbook, rows)
         self.assertTrue(result["warnings"], "Text alignment is heuristic and should be reported")
 
+    def test_text_strategy_falls_back_to_ruled_table(self):
+        source = self.folder / "ruled-text-strategy.pdf"
+        rows = [["序号", "品名", "规格", "报价", "执行价"]]
+        save_one_table(source, rows, rectangles=True)
+        result, workbook = self.convert(source, parser_mode="generic",
+                                        table_strategy="text")
+        self.assert_source_rows(workbook, rows)
+        self.assertTrue(any("框线" in warning and "自动" in warning
+                            for warning in result["warnings"]), result["warnings"])
+
     def test_auto_detects_borderless_table(self):
         source = self.folder / "borderless-auto.pdf"
         rows = [["Code", "Category", "Count"],
