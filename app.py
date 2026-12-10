@@ -1,6 +1,6 @@
 # -*- coding: utf-8 -*-
 """
-PDF 表格转 Excel —— 网页版（单端口 HTTP 服务，兼容天天采配）
+PDF to Excel —— 网页版 PDF 表格智能转换服务
 
 · 转换核心：converter_core.py（专用模板及通用表格模式）
 · 前端：static/index.html
@@ -169,7 +169,7 @@ def config():
     return jsonify(needCode=bool(ACCESS_CODE),
                    codeOk=(not ACCESS_CODE or supplied == ACCESS_CODE),
                    maxUploadMB=MAX_UPLOAD_MB,
-                   version="v1.7-web",
+                   version="v1.8-web",
                    parserModes=list(PARSER_LABELS),
                    tableStrategies=list(STRATEGY_LABELS))
 
@@ -273,7 +273,7 @@ if __name__ == "__main__":
     threads = int(os.environ.get("THREADS", "4"))
     if not ACCESS_CODE:
         print("!!! 警告：ACCESS_CODE 未设置，服务无口令对外开放 !!!", flush=True)
-    print("PDF 表格转 Excel 网页版 http://%s:%d" % (host, port), flush=True)
+    print("PDF to Excel 网页版 http://%s:%d" % (host, port), flush=True)
 
     if os.environ.get("DEV_SERVER") == "1":
         # 本地调试才用 Flask 自带服务器

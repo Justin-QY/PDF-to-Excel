@@ -1,8 +1,10 @@
-# PDF 表格转 Excel · 网页版（兼容天天采配）
+# PDF to Excel
 
-把常见文字型、扫描型和图片型 PDF 中的框线表格转换成 Excel，同时保留「天天采配」商品清单的专用识别与排版。通过浏览器上传，不需要安装客户端。
+网页版 PDF 表格智能转换工具。支持文字型、扫描型和图片型 PDF，提取表格到 Excel，并尽量还原原页面的标题、边框、合并单元格、行列尺寸和表外文字。内置本地中文 OCR，同时兼容「天天采配」商品清单的专用识别与排版。
 
-> 需要 Windows 桌面客户端？那是另一个独立项目：[tiantian-caipei-pdf2excel](https://github.com/Justin-QY/tiantian-caipei-pdf2excel)
+线上服务：[https://www.qyder.com/ttqd/](https://www.qyder.com/ttqd/)
+
+> 需要 Windows 桌面客户端？可使用独立项目：[tiantian-caipei-pdf2excel](https://github.com/Justin-QY/tiantian-caipei-pdf2excel)
 
 ![platform](https://img.shields.io/badge/platform-Docker%20%2F%20Linux-blue)
 ![python](https://img.shields.io/badge/python-3.12-3776AB)
@@ -10,7 +12,7 @@
 
 ---
 
-## 功能
+## 核心功能
 
 - 浏览器上传 / 拖放 / 添加整个文件夹，勾选要转换的文件
 - 三种解析模式：自动识别 / 通用表格 / 天天采配专用
